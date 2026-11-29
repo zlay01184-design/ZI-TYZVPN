@@ -25,9 +25,6 @@ REPO_URL="https://github.com/apernet/hysteria"
 CONFIG_FILE="$CONFIG_DIR/config.json"
 CURL_FLAGS=(-L -f -q --retry 5 --retry-delay 10 --retry-max-time 60)
 
-mkdir -p "$CONFIG_DIR"
-touch "$USER_DB"
-
 has_command() {
     local _command=$1
     type -P "$_command" > /dev/null 2>&1
@@ -41,25 +38,23 @@ make_temp() {
     command mktemp "$@" "hyservinst.XXXXXXXXXX"
 }
 
-term_tput() {
-    if has_command tput; then
-        command tput "$@"
-    fi
-}
-
-tred() { term_tput setaf 1 2>/dev/null || true; }
-tgreen() { term_tput setaf 2 2>/dev/null || true; }
-tyellow() { term_tput setaf 3 2>/dev/null || true; }
-tblue() { term_tput setaf 4 2>/dev/null || true; }
-tbold() { term_tput bold 2>/dev/null || true; }
-treset() { term_tput sgr0 2>/dev/null || true; }
-
 check_permission() {
     if [[ "$UID" -eq '0' ]]; then
         return
     fi
     echo "Please run this script with root privileges."
     exit 13
+}
+
+install_prereqs() {
+    echo "Installing required packages (sqlite3, curl, jq, etc.)..."
+    export DEBIAN_FRONTEND=noninteractive
+    echo "iptables-persistent iptables-persistent/autosave_v4 boolean true" | debconf-set-selections 2>/dev/null || true
+    echo "iptables-persistent iptables-persistent/autosave_v6 boolean true" | debconf-set-selections 2>/dev/null || true
+    apt-get update -qq
+    apt-get install -y -qq iptables-persistent sqlite3 curl jq bsdmainutils iproute2 openssl
+    mkdir -p "$CONFIG_DIR"
+    touch "$USER_DB"
 }
 
 download_hysteria() {
@@ -346,8 +341,6 @@ setup_ssl() {
 
 start_services() {
     echo "Configuring network optimizations (BBR & iptables)..."
-    apt-get update -qq && apt-get -y install iptables-persistent sqlite3 curl jq bsdmainutils iproute2 openssl
-
     echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
     echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf
     echo "net.ipv4.ip_forward = 1" >> /etc/sysctl.conf
@@ -366,6 +359,7 @@ start_services() {
 
 main() {
     check_permission
+    install_prereqs
     setup_db
     perform_install_hysteria_binary
     tpl_etc_hysteria_config_json

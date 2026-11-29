@@ -2,8 +2,11 @@
 # (c) 2026 Thu Ya Zaw (TYZ VPN Advanced Version with User Limit & Online Monitor)
 set -e
 
-# Domain Name
-DOMAIN="nfene01.tyzvpn.shop"
+# =========================================================
+# VPS အသစ်ပြောင်းတိုင်း ဒီ DOMAIN တစ်နေရာတည်းသာ ပြောင်းပါ
+# =========================================================
+DOMAIN="ufire1.symvpn.shop"
+
 # PROTOCOL
 PROTOCOL="udp"
 # UDP PORT
@@ -14,8 +17,6 @@ OBFS="tyzudp"
 PASSWORD="tyzudp"
 
 # Script paths
-SCRIPT_NAME="$(basename "$0")"
-SCRIPT_ARGS=("$@")
 EXECUTABLE_INSTALL_PATH="/usr/local/bin/hysteria"
 SYSTEMD_SERVICES_DIR="/etc/systemd/system"
 CONFIG_DIR="/etc/hysteria"
@@ -27,32 +28,31 @@ CURL_FLAGS=(-L -f -q --retry 5 --retry-delay 10 --retry-max-time 60)
 mkdir -p "$CONFIG_DIR"
 touch "$USER_DB"
 
-# Utility functions
 has_command() {
     local _command=$1
     type -P "$_command" > /dev/null 2>&1
 }
 
-http_get_or_post() {
+dl_curl() {
     command curl "${CURL_FLAGS[@]}" "$@"
 }
 
-mktemp() {
+make_temp() {
     command mktemp "$@" "hyservinst.XXXXXXXXXX"
 }
 
-tput() {
+term_tput() {
     if has_command tput; then
         command tput "$@"
     fi
 }
 
-tred() { tput setaf 1 2>/dev/null || true; }
-tgreen() { tput setaf 2 2>/dev/null || true; }
-tyellow() { tput setaf 3 2>/dev/null || true; }
-tblue() { tput setaf 4 2>/dev/null || true; }
-tbold() { tput bold 2>/dev/null || true; }
-treset() { tput sgr0 2>/dev/null || true; }
+tred() { term_tput setaf 1 2>/dev/null || true; }
+tgreen() { term_tput setaf 2 2>/dev/null || true; }
+tyellow() { term_tput setaf 3 2>/dev/null || true; }
+tblue() { term_tput setaf 4 2>/dev/null || true; }
+tbold() { term_tput bold 2>/dev/null || true; }
+treset() { term_tput sgr0 2>/dev/null || true; }
 
 check_permission() {
     if [[ "$UID" -eq '0' ]]; then
@@ -67,7 +67,7 @@ download_hysteria() {
     local _destination="$2"
     local _download_url="$REPO_URL/releases/download/$_version/hysteria-linux-amd64"
     echo "Downloading hysteria binary..."
-    if ! http_get_or_post -R -H 'Cache-Control: no-cache' "$_download_url" -o "$_destination"; then
+    if ! dl_curl -R -H 'Cache-Control: no-cache' "$_download_url" -o "$_destination"; then
         echo "Download failed! Please check your network."
         return 11
     fi
@@ -140,7 +140,7 @@ EOF
 
 perform_install_hysteria_binary() {
     local _tmpfile
-    _tmpfile=$(mktemp)
+    _tmpfile=$(make_temp)
     if ! download_hysteria "v1.3.5" "$_tmpfile"; then
         rm -f "$_tmpfile"
         exit 11
@@ -346,7 +346,7 @@ setup_ssl() {
 
 start_services() {
     echo "Configuring network optimizations (BBR & iptables)..."
-    apt-get update -qq && apt-get -y install iptables-persistent sqlite3 curl jq bsdmainutils iproute2
+    apt-get update -qq && apt-get -y install iptables-persistent sqlite3 curl jq bsdmainutils iproute2 openssl
 
     echo "net.core.default_qdisc=fq" >> /etc/sysctl.conf
     echo "net.ipv4.tcp_congestion_control=bbr" >> /etc/sysctl.conf

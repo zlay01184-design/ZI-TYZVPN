@@ -1,495 +1,246 @@
+cat << 'EOF' > /tmp/tyzudp_setup.sh
 #!/usr/bin/env bash
-#
-# Try `tyzudp.sh --help` for usage.
-#
-
 set -e
 
-# Domain Name
-DOMAIN="ufire1.symvpn.shop"
+if [[ "$EUID" -ne 0 ]]; then
+  echo "Please run as root or sudo."
+  exit 1
+fi
 
-# PROTOCOL
-PROTOCOL="udp"
+apt-get update -qq
+DEBIAN_FRONTEND=noninteractive apt-get install -y -qq curl sqlite3 openssl iptables-persistent iproute2 python3
 
-# UDP PORT
+ARCH="$(uname -m)"
+case "$ARCH" in
+  x86_64|amd64) H_ARCH="amd64" ;;
+  aarch64|arm64) H_ARCH="arm64" ;;
+  armv7l) H_ARCH="arm" ;;
+  i386|i686) H_ARCH="386" ;;
+  *) echo "Unsupported architecture: $ARCH"; exit 1 ;;
+esac
+
+DEFAULT_IP=$(curl -4 -s --connect-timeout 4 ifconfig.me 2>/dev/null || hostname -I | awk '{print $1}')
+
+echo ""
+echo "========================================="
+echo "        TYZ-UDP INSTALLER SETUP"
+echo "========================================="
+read -rp "Enter VPS IP (default: ${DEFAULT_IP}): " VPS_IP
+VPS_IP="${VPS_IP:-$DEFAULT_IP}"
+
+read -rp "Enter Host / Domain (default: ${VPS_IP}): " HOST_DOMAIN
+HOST_DOMAIN="${HOST_DOMAIN:-$VPS_IP}"
+
+read -rp "Enter OBFS string (default: tyzudp): " OBFS_VAL
+OBFS_VAL="${OBFS_VAL:-tyzudp}"
+
 UDP_PORT=":36712"
-
-# OBFS
-OBFS="tyzudp"
-
-# PASSWORDS
-PASSWORD="tyzudp"
-
-# Menu / Manager settings
-MENU_CMD="tyzudp"
-MANAGER_URL="https://raw.githubusercontent.com/zlay01184-design/ZI-TYZVPN/main/tyzudp_manager.sh"
-
-# Script paths
-SCRIPT_NAME="$(basename "$0")"
-SCRIPT_ARGS=("$@")
-EXECUTABLE_INSTALL_PATH="/usr/local/bin/hysteria"
-SYSTEMD_SERVICES_DIR="/etc/systemd/system"
 CONFIG_DIR="/etc/hysteria"
-USER_DB="$CONFIG_DIR/udpusers.db"
-REPO_URL="https://github.com/apernet/hysteria"
 CONFIG_FILE="$CONFIG_DIR/config.json"
-API_BASE_URL="https://api.github.com/repos/apernet/hysteria"
-CURL_FLAGS=(-L -f -q --retry 5 --retry-delay 10 --retry-max-time 60)
-PACKAGE_MANAGEMENT_INSTALL="${PACKAGE_MANAGEMENT_INSTALL:-}"
-SYSTEMD_SERVICE="$SYSTEMD_SERVICES_DIR/hysteria-server.service"
-mkdir -p "$CONFIG_DIR"
-touch "$USER_DB"
+USER_DB="$CONFIG_DIR/udpusers.db"
+BIN_PATH="/usr/local/bin/hysteria"
+MANAGER_PATH="/usr/local/bin/tyzudp_manager.sh"
+SYMLINK_PATH="/usr/local/bin/tyzudp"
+WEB_SCRIPT="/usr/local/bin/tyzudp_web.py"
 
-# Other configurations
-OPERATING_SYSTEM=""
-ARCHITECTURE=""
-HYSTERIA_USER=""
-HYSTERIA_HOME_DIR=""
-VERSION=""
-FORCE=""
-LOCAL_FILE=""
-FORCE_NO_ROOT=""
-FORCE_NO_SYSTEMD=""
-OPERATION=""
+curl -fsSL "https://github.com/apernet/hysteria/releases/download/v1.3.5/hysteria-linux-${H_ARCH}" -o "$BIN_PATH"
+chmod +x "$BIN_PATH"
 
-# Utility functions
-has_command() {
-    local _command=$1
-    type -P "$_command" > /dev/null 2>&1
-}
+mkdir -p "$CONFIG_DIR" /var/log/hysteria
 
-curl() {
-    command curl "${CURL_FLAGS[@]}" "$@"
-}
+sqlite3 "$USER_DB" << 'SQL'
+CREATE TABLE IF NOT EXISTS users (
+  username TEXT PRIMARY KEY,
+  password TEXT NOT NULL,
+  expiry_ts INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+);
+SQL
 
-mktemp() {
-    command mktemp "$@" "hyservinst.XXXXXXXXXX"
-}
+cat << ENVEOF > "$CONFIG_DIR/tyzudp.env"
+VPS_IP="$VPS_IP"
+HOST_DOMAIN="$HOST_DOMAIN"
+OBFS_VAL="$OBFS_VAL"
+UDP_PORT="$UDP_PORT"
+ENVEOF
 
-tput() {
-    if has_command tput; then
-        command tput "$@"
-    fi
-}
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$CONFIG_DIR/hysteria.server.key" \
+  -out "$CONFIG_DIR/hysteria.server.crt" \
+  -days 3650 \
+  -subj "/CN=${HOST_DOMAIN}" \
+  -addext "subjectAltName=DNS:${HOST_DOMAIN},IP:${VPS_IP}" 2>/dev/null || \
+openssl req -x509 -newkey rsa:2048 -nodes \
+  -keyout "$CONFIG_DIR/hysteria.server.key" \
+  -out "$CONFIG_DIR/hysteria.server.crt" \
+  -days 3650 \
+  -subj "/CN=${HOST_DOMAIN}"
 
-tred() {
-    tput setaf 1
-}
+cat << 'PYEOF' > "$WEB_SCRIPT"
+#!/usr/bin/env python3
+import http.server
+import json
+import sqlite3
+import time
+import urllib.parse
 
-tgreen() {
-    tput setaf 2
-}
+DB_PATH = "/etc/hysteria/udpusers.db"
+ENV_PATH = "/etc/hysteria/tyzudp.env"
 
-tyellow() {
-    tput setaf 3
-}
+def get_env():
+    data = {}
+    try:
+        with open(ENV_PATH) as f:
+            for line in f:
+                if "=" in line:
+                    k, v = line.strip().split("=", 1)
+                    data[k] = v.strip('"')
+    except Exception:
+        pass
+    return data
 
-tblue() {
-    tput setaf 4
-}
+def get_stats():
+    now = int(time.time())
+    conn = sqlite3.connect(DB_PATH)
+    cur = conn.cursor()
+    cur.execute("SELECT username, password, expiry_ts, created_at FROM users ORDER BY username ASC")
+    rows = cur.fetchall()
+    conn.close()
 
-taoi() {
-    tput setaf 6
-}
+    users = []
+    active_count = 0
+    expired_count = 0
+    for u, p, exp, created in rows:
+        is_active = exp > now
+        if is_active:
+            active_count += 1
+        else:
+            expired_count += 1
+        rem_days = max(0, (exp - now) // 86400)
+        exp_str = time.strftime("%Y-%m-%d %H:%M", time.localtime(exp))
+        users.append({
+            "username": u,
+            "password": p,
+            "status": "ACTIVE" if is_active else "EXPIRED",
+            "remaining_days": rem_days,
+            "expiry": exp_str,
+            "created": created
+        })
 
-tbold() {
-    tput bold
-}
+    return {
+        "total_users": len(users),
+        "active_users": active_count,
+        "expired_users": expired_count,
+        "users": users
+    }
 
-treset() {
-    tput sgr0
-}
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        parsed = urllib.parse.urlparse(self.path)
+        env = get_env()
+        stats = get_stats()
 
-note() {
-    local _msg="$1"
-    echo -e "$SCRIPT_NAME: $(tbold)note: $_msg$(treset)"
-}
+        if parsed.path == "/api/stats":
+            body = json.dumps(stats, indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+            return
 
-warning() {
-    local _msg="$1"
-    echo -e "$SCRIPT_NAME: $(tyellow)warning: $_msg$(treset)"
-}
+        rows_html = ""
+        for u in stats["users"]:
+            badge = '<span style="color:#16a34a;font-weight:bold;">ACTIVE</span>' if u["status"] == "ACTIVE" else '<span style="color:#dc2626;font-weight:bold;">EXPIRED</span>'
+            rows_html += f"""
+            <tr>
+              <td>{u['username']}</td>
+              <td>{u['password']}</td>
+              <td>{badge}</td>
+              <td>{u['remaining_days']} days</td>
+              <td>{u['expiry']}</td>
+            </tr>
+            """
 
-error() {
-    local _msg="$1"
-    echo -e "$SCRIPT_NAME: $(tred)error: $_msg$(treset)"
-}
+        if not rows_html:
+            rows_html = '<tr><td colspan="5" style="text-align:center;">No users found</td></tr>'
 
-show_argument_error_and_exit() {
-    local _error_msg="$1"
-    error "$_error_msg"
-    echo "Try \"$0 --help\" for the usage." >&2
-    exit 22
-}
+        html = f"""<!DOCTYPE html>
+<html>
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="refresh" content="5">
+<title>TYZ-UDP Live Users</title>
+<style>
+  body {{ font-family: Arial, sans-serif; background: #0f172a; color: #f8fafc; margin: 0; padding: 20px; }}
+  .box {{ max-width: 900px; margin: auto; background: #1e293b; padding: 20px; border-radius: 10px; }}
+  h2 {{ margin-top: 0; color: #38bdf8; }}
+  .cards {{ display: flex; gap: 12px; flex-wrap: wrap; margin-bottom: 20px; }}
+  .card {{ flex: 1; min-width: 160px; background: #0f172a; padding: 15px; border-radius: 8px; border: 1px solid #334155; }}
+  .num {{ font-size: 28px; font-weight: bold; color: #22c55e; }}
+  table {{ width: 100%; border-collapse: collapse; background: #0f172a; }}
+  th, td {{ padding: 10px; border: 1px solid #334155; text-align: left; font-size: 14px; }}
+  th {{ background: #334155; }}
+  .meta {{ color: #94a3b8; font-size: 13px; margin-bottom: 15px; }}
+</style>
+</head>
+<body>
+<div class="box">
+  <h2>TYZ-UDP Live User Monitor</h2>
+  <div class="meta">IP: {env.get('VPS_IP','')} | Host: {env.get('HOST_DOMAIN','')} | OBFS: {env.get('OBFS_VAL','')} | Auto-refresh: 5s</div>
+  <div class="cards">
+    <div class="card"><div>Total Users</div><div class="num">{stats['total_users']}</div></div>
+    <div class="card"><div>Active Users</div><div class="num">{stats['active_users']}</div></div>
+    <div class="card"><div>Expired Users</div><div class="num" style="color:#f87171;">{stats['expired_users']}</div></div>
+  </div>
+  <table>
+    <thead>
+      <tr><th>Username</th><th>Password</th><th>Status</th><th>Left</th><th>Expiry</th></tr>
+    </thead>
+    <tbody>{rows_html}</tbody>
+  </table>
+</div>
+</body>
+</html>"""
+        body = html.encode("utf-8")
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
 
-install_content() {
-    local _install_flags="$1"
-    local _content="$2"
-    local _destination="$3"
-
-    local _tmpfile="$(mktemp)"
-
-    echo -ne "Install $_destination ... "
-    echo "$_content" > "$_tmpfile"
-    if install "$_install_flags" "$_tmpfile" "$_destination"; then
-        echo -e "ok"
-    fi
-
-    rm -f "$_tmpfile"
-}
-
-remove_file() {
-    local _target="$1"
-
-    echo -ne "Remove $_target ... "
-    if rm -f "$_target"; then
-        echo -e "ok"
-    fi
-}
-
-exec_sudo() {
-    local _saved_ifs="$IFS"
-    IFS=$'\n'
-    local _preserved_env=(
-        $(env | grep "^PACKAGE_MANAGEMENT_INSTALL=" || true)
-        $(env | grep "^OPERATING_SYSTEM=" || true)
-        $(env | grep "^ARCHITECTURE=" || true)
-        $(env | grep "^HYSTERIA_\w*=" || true)
-        $(env | grep "^FORCE_\w*=" || true)
-    )
-    IFS="$_saved_ifs"
-
-    exec sudo env \
-    "${_preserved_env[@]}" \
-    "$@"
-}
-
-install_software() {
-    local package="$1"
-    if has_command apt-get; then
-        echo "Installing $package using apt-get..."
-        apt-get update && apt-get install -y "$package"
-    elif has_command dnf; then
-        echo "Installing $package using dnf..."
-        dnf install -y "$package"
-    elif has_command yum; then
-        echo "Installing $package using yum..."
-        yum install -y "$package"
-    elif has_command zypper; then
-        echo "Installing $package using zypper..."
-        zypper install -y "$package"
-    elif has_command pacman; then
-        echo "Installing $package using pacman..."
-        pacman -Sy --noconfirm "$package"
-    else
-        echo "Error: No supported package manager found. Please install $package manually."
-        exit 1
-    fi
-}
-
-is_user_exists() {
-    local _user="$1"
-    id "$_user" > /dev/null 2>&1
-}
-
-check_permission() {
-    if [ "$UID" -eq '0' ]; then
+    def log_message(self, format, *args):
         return
-    fi
 
-    note "The user currently executing this script is not root."
+if __name__ == "__main__":
+    server = http.server.ThreadingHTTPServer(("0.0.0.0", 8899), Handler)
+    server.serve_forever()
+PYEOF
+chmod +x "$WEB_SCRIPT"
 
-    case "$FORCE_NO_ROOT" in
-        '1')
-            warning "FORCE_NO_ROOT=1 is specified, we will process without root and you may encounter the insufficient privilege error."
-            ;;
-        *)
-            if has_command sudo; then
-                note "Re-running this script with sudo, you can also specify FORCE_NO_ROOT=1 to force this script running with current user."
-                exec_sudo "$0" "${SCRIPT_ARGS[@]}"
-            else
-                error "Please run this script with root or specify FORCE_NO_ROOT=1 to force this script running with current user."
-                exit 13
-            fi
-            ;;
-    esac
-}
+cat << 'MGR' > "$MANAGER_PATH"
+#!/usr/bin/env bash
+DB_PATH="/etc/hysteria/udpusers.db"
+CONFIG_FILE="/etc/hysteria/config.json"
+ENV_FILE="/etc/hysteria/tyzudp.env"
 
-check_environment_operating_system() {
-    if [ -n "$OPERATING_SYSTEM" ]; then
-        warning "OPERATING_SYSTEM=$OPERATING_SYSTEM is specified, operating system detection will not be performed."
-        return
-    fi
+source "$ENV_FILE" 2>/dev/null || true
+VPS_IP="${VPS_IP:-127.0.0.1}"
+HOST_DOMAIN="${HOST_DOMAIN:-$VPS_IP}"
+OBFS_VAL="${OBFS_VAL:-tyzudp}"
+UDP_PORT="${UDP_PORT:-:36712}"
 
-    if [ "x$(uname)" == "xLinux" ]; then
-        OPERATING_SYSTEM=linux
-        return
-    fi
+sync_active_users_and_restart() {
+  local now auth_list
+  now=$(date +%s)
+  auth_list=$(sqlite3 "$DB_PATH" "SELECT username || ':' || password FROM users WHERE expiry_ts > $now ORDER BY username ASC;" | paste -sd, -)
 
-    error "This script only supports Linux."
-    note "Specify OPERATING_SYSTEM=[linux|darwin|freebsd|windows] to bypass this check and force this script running on this $(uname)."
-    exit 95
-}
-
-check_environment_architecture() {
-    if [ -n "$ARCHITECTURE" ]; then
-        warning "ARCHITECTURE=$ARCHITECTURE is specified, architecture detection will not be performed."
-        return
-    fi
-
-    case "$(uname -m)" in
-        'i386' | 'i686')
-            ARCHITECTURE='386'
-            ;;
-        'amd64' | 'x86_64')
-            ARCHITECTURE='amd64'
-            ;;
-        'armv5tel' | 'armv6l' | 'armv7' | 'armv7l')
-            ARCHITECTURE='arm'
-            ;;
-        'armv8' | 'aarch64')
-            ARCHITECTURE='arm64'
-            ;;
-        'mips' | 'mipsle' | 'mips64' | 'mips64le')
-            ARCHITECTURE='mipsle'
-            ;;
-        's390x')
-            ARCHITECTURE='s390x'
-            ;;
-        *)
-            error "The architecture '$(uname -a)' is not supported."
-            note "Specify ARCHITECTURE=<architecture> to bypass this check and force this script running on this $(uname -m)."
-            exit 8
-            ;;
-    esac
-}
-
-check_environment_systemd() {
-    if [ -d "/run/systemd/system" ] || grep -q systemd <(ls -l /sbin/init 2>/dev/null || true); then
-        return
-    fi
-
-    case "$FORCE_NO_SYSTEMD" in
-        '1')
-            warning "FORCE_NO_SYSTEMD=1 is specified, we will process as normal even if systemd is not detected by us."
-            ;;
-        '2')
-            warning "FORCE_NO_SYSTEMD=2 is specified, we will process but all systemd related commands will not be executed."
-            ;;
-        *)
-            error "This script only supports Linux distributions with systemd."
-            note "Specify FORCE_NO_SYSTEMD=1 to disable this check and force this script running as systemd is detected."
-            note "Specify FORCE_NO_SYSTEMD=2 to disable this check along with all systemd related commands."
-            ;;
-    esac
-}
-
-parse_arguments() {
-    while [ "$#" -gt '0' ]; do
-        case "$1" in
-            '--remove')
-                if [ -n "$OPERATION" ] && [ "$OPERATION" != 'remove' ]; then
-                    show_argument_error_and_exit "Option '--remove' is conflicted with other options."
-                fi
-                OPERATION='remove'
-                ;;
-            '--version')
-                VERSION="$2"
-                if [ -z "$VERSION" ]; then
-                    show_argument_error_and_exit "Please specify the version for option '--version'."
-                fi
-                shift
-                if [[ ! "$VERSION" == v* ]]; then
-                    show_argument_error_and_exit "Version numbers should begin with 'v' (such like 'v1.3.1'), got '$VERSION'"
-                fi
-                ;;
-            '-h' | '--help')
-                show_usage_and_exit
-                ;;
-            '-l' | '--local')
-                LOCAL_FILE="$2"
-                if [ -z "$LOCAL_FILE" ]; then
-                    show_argument_error_and_exit "Please specify the local binary to install for option '-l' or '--local'."
-                fi
-                break
-                ;;
-            *)
-                show_argument_error_and_exit "Unknown option '$1'"
-                ;;
-        esac
-        shift
-    done
-
-    if [ -z "$OPERATION" ]; then
-        OPERATION='install'
-    fi
-
-    # validate arguments
-    case "$OPERATION" in
-        'install')
-            if [ -n "$VERSION" ] && [ -n "$LOCAL_FILE" ]; then
-                show_argument_error_and_exit '--version and --local cannot be specified together.'
-            fi
-            ;;
-        *)
-            if [ -n "$VERSION" ]; then
-                show_argument_error_and_exit "--version is only available when installing."
-            fi
-            if [ -n "$LOCAL_FILE" ]; then
-                show_argument_error_and_exit "--local is only available when installing."
-            fi
-            ;;
-    esac
-}
-
-check_hysteria_homedir() {
-    local _default_hysteria_homedir="$1"
-
-    if [ -n "$HYSTERIA_HOME_DIR" ]; then
-        return
-    fi
-
-    if ! is_user_exists "$HYSTERIA_USER"; then
-        HYSTERIA_HOME_DIR="$_default_hysteria_homedir"
-        return
-    fi
-
-    HYSTERIA_HOME_DIR="$(eval echo ~"$HYSTERIA_USER")"
-}
-
-download_hysteria() {
-    local _version="${1:-v1.3.5}"
-    local _destination="$2"
-
-    local _download_url="$REPO_URL/releases/download/$_version/hysteria-$OPERATING_SYSTEM-$ARCHITECTURE"
-    echo "Downloading hysteria archive: $_download_url ..."
-    if ! curl -R -H 'Cache-Control: no-cache' "$_download_url" -o "$_destination"; then
-        error "Download failed! Please check your network and try again."
-        return 11
-    fi
-    return 0
-}
-
-check_hysteria_user() {
-    local _default_hysteria_user="$1"
-
-    if [ -n "$HYSTERIA_USER" ]; then
-        return
-    fi
-
-    if [ ! -e "$SYSTEMD_SERVICES_DIR/hysteria-server.service" ]; then
-        HYSTERIA_USER="$_default_hysteria_user"
-        return
-    fi
-
-    HYSTERIA_USER="$(grep -o '^User=\w*' "$SYSTEMD_SERVICES_DIR/hysteria-server.service" | tail -1 | cut -d '=' -f 2 || true)"
-
-    if [ -z "$HYSTERIA_USER" ]; then
-        HYSTERIA_USER="$_default_hysteria_user"
-    fi
-}
-
-check_environment_curl() {
-    if ! has_command curl; then
-        install_software "curl"
-    fi
-}
-
-check_environment_grep() {
-    if ! has_command grep; then
-        install_software "grep"
-    fi
-}
-
-check_environment_sqlite3() {
-    if ! has_command sqlite3; then
-        install_software "sqlite3"
-    fi
-}
-
-check_environment_pip() {
-    if ! has_command pip; then
-        install_software "pip"
-    fi
-}
-
-check_environment_jq() {
-    if ! has_command jq; then
-        install_software "jq"
-    fi
-}
-
-check_environment() {
-    check_environment_operating_system
-    check_environment_architecture
-    check_environment_systemd
-    check_environment_curl
-    check_environment_grep
-    check_environment_pip
-    check_environment_sqlite3
-    check_environment_jq
-}
-
-show_usage_and_exit() {
-    echo
-    echo -e "\t$(tbold)$SCRIPT_NAME$(treset) - TYZ-UDP server install script"
-    echo
-    echo -e "Usage:"
-    echo
-    echo -e "$(tbold)Install TYZ-UDP$(treset)"
-    echo -e "\t$0 [ -f | -l <file> | --version <version> ]"
-    echo -e "Flags:"
-    echo -e "\t-f, --force\tForce re-install latest or specified version even if it has been installed."
-    echo -e "\t-l, --local <file>\tInstall specified binary instead of download it."
-    echo -e "\t--version <version>\tInstall specified version instead of the latest."
-    echo
-    echo -e "$(tbold)Remove TYZ-UDP$(treset)"
-    echo -e "\t$0 --remove"
-    echo
-    echo -e "$(tbold)Show this help$(treset)"
-    echo -e "\t$0 -h"
-    echo -e "\t$0 --help"
-    exit 0
-}
-
-tpl_hysteria_server_service_base() {
-    local _config_name="$1"
-
-    cat << EOF
-[Unit]
-Description=TYZ-UDP Service
-After=network.target
-
-[Service]
-User=root
-Group=root
-WorkingDirectory=/etc/hysteria
-Environment="PATH=/usr/local/bin/hysteria"
-ExecStart=/usr/local/bin/hysteria server --config /etc/hysteria/config.json
-
-[Install]
-WantedBy=multi-user.target
-EOF
-}
-
-tpl_hysteria_server_service() {
-    tpl_hysteria_server_service_base 'config'
-}
-
-tpl_hysteria_server_x_service() {
-    tpl_hysteria_server_service_base '%i'
-}
-
-tpl_etc_hysteria_config_json() {
-    local_users=$(fetch_users)
-
-    mkdir -p "$CONFIG_DIR"
-
-    cat << EOF > "$CONFIG_FILE"
+  cat << JSONCFG > "$CONFIG_FILE"
 {
-  "server": "$DOMAIN",
-  "listen": "$UDP_PORT",
-  "protocol": "$PROTOCOL",
+  "server": "${HOST_DOMAIN}",
+  "listen": "${UDP_PORT}",
+  "protocol": "udp",
   "cert": "/etc/hysteria/hysteria.server.crt",
   "key": "/etc/hysteria/hysteria.server.key",
   "up": "100 Mbps",
@@ -498,334 +249,211 @@ tpl_etc_hysteria_config_json() {
   "down_mbps": 100,
   "disable_udp": false,
   "insecure": true,
-  "obfs": "$OBFS",
+  "obfs": "${OBFS_VAL}",
   "auth": {
     "mode": "passwords",
     "config": [
-      "$(echo $local_users)"
+      "${auth_list}"
     ]
   }
 }
-EOF
+JSONCFG
+  systemctl restart hysteria-server.service
 }
 
-setup_db() {
-    echo "Setting up database"
-    mkdir -p "$(dirname "$USER_DB")"
-
-    if [ ! -f "$USER_DB" ]; then
-        sqlite3 "$USER_DB" ".databases"
-        if [ $? -ne 0 ]; then
-            echo "Error: Unable to create database file at $USER_DB"
-            exit 1
-        fi
-    fi
-
-    sqlite3 "$USER_DB" <<EOF
-CREATE TABLE IF NOT EXISTS users (
-    username TEXT PRIMARY KEY,
-    password TEXT NOT NULL
-);
-EOF
-
-    table_exists=$(sqlite3 "$USER_DB" "SELECT name FROM sqlite_master WHERE type='table' AND name='users';")
-    if [ "$table_exists" == "users" ]; then
-        echo "Database setup completed successfully. Table 'users' exists."
-
-        default_username="default"
-        default_password="password"
-        user_exists=$(sqlite3 "$USER_DB" "SELECT username FROM users WHERE username='$default_username';")
-
-        if [ -z "$user_exists" ]; then
-            sqlite3 "$USER_DB" "INSERT INTO users (username, password) VALUES ('$default_username', '$default_password');"
-            if [ $? -eq 0 ]; then
-                echo "Default user created successfully."
-            else
-                echo "Error: Failed to create default user."
-            fi
-        else
-            echo "Default user already exists."
-        fi
-    else
-        echo "Error: Table 'users' was not created successfully."
-        echo "Current database schema:"
-        sqlite3 "$USER_DB" ".schema"
-        exit 1
-    fi
+create_account() {
+  read -rp "Username: " u
+  read -rp "Password: " p
+  read -rp "Days (e.g. 30): " days
+  if [[ -z "$u" || -z "$p" || ! "$days" =~ ^[0-9]+$ || "$days" -le 0 ]]; then
+    echo "Invalid input!"
+    sleep 1
+    return
+  fi
+  local now exp created
+  now=$(date +%s)
+  exp=$((now + days * 86400))
+  created=$(date "+%Y-%m-%d %H:%M")
+  sqlite3 "$DB_PATH" "INSERT OR REPLACE INTO users (username, password, expiry_ts, created_at) VALUES ('$u', '$p', $exp, '$created');"
+  sync_active_users_and_restart
+  echo "Account '$u' created for $days days."
+  sleep 1
 }
 
-fetch_users() {
-    DB_PATH="/etc/hysteria/udpusers.db"
-    if [ -f "$DB_PATH" ]; then
-        sqlite3 "$DB_PATH" "SELECT username || ':' || password FROM users;" | paste -sd, -
-    fi
+view_accounts() {
+  local now
+  now=$(date +%s)
+  echo "================ ACCOUNTS ================"
+  sqlite3 -header -column "$DB_PATH" "
+    SELECT
+      username,
+      password,
+      CASE WHEN expiry_ts > $now THEN 'ACTIVE' ELSE 'EXPIRED' END AS status,
+      CASE WHEN expiry_ts > $now THEN ((expiry_ts - $now) / 86400) ELSE 0 END AS days_left,
+      datetime(expiry_ts, 'unixepoch', 'localtime') AS expiry_date
+    FROM users
+    ORDER BY username ASC;
+  "
+  echo "=========================================="
+  read -rp "Press Enter to continue..."
 }
 
-perform_install_hysteria_binary() {
-    if [ -n "$LOCAL_FILE" ]; then
-        note "Performing local install: $LOCAL_FILE"
-
-        echo -ne "Installing hysteria executable ... "
-
-        if install -Dm755 "$LOCAL_FILE" "$EXECUTABLE_INSTALL_PATH"; then
-            echo "ok"
-        else
-            exit 2
-        fi
-
-        return
-    fi
-
-    local _tmpfile=$(mktemp)
-
-    if ! download_hysteria "$VERSION" "$_tmpfile"; then
-        rm -f "$_tmpfile"
-        exit 11
-    fi
-
-    echo -ne "Installing hysteria executable ... "
-
-    if install -Dm755 "$_tmpfile" "$EXECUTABLE_INSTALL_PATH"; then
-        echo "ok"
-    else
-        exit 13
-    fi
-
-    rm -f "$_tmpfile"
+renew_account() {
+  read -rp "Username to renew: " u
+  read -rp "Add days (e.g. 30): " days
+  if [[ -z "$u" || ! "$days" =~ ^[0-9]+$ || "$days" -le 0 ]]; then
+    echo "Invalid input!"
+    sleep 1
+    return
+  fi
+  local cur_exp now base_ts new_exp
+  now=$(date +%s)
+  cur_exp=$(sqlite3 "$DB_PATH" "SELECT expiry_ts FROM users WHERE username='$u';" 2>/dev/null || true)
+  if [[ -z "$cur_exp" ]]; then
+    echo "User '$u' not found!"
+    sleep 1
+    return
+  fi
+  if [[ "$cur_exp" -gt "$now" ]]; then
+    base_ts="$cur_exp"
+  else
+    base_ts="$now"
+  fi
+  new_exp=$((base_ts + days * 86400))
+  sqlite3 "$DB_PATH" "UPDATE users SET expiry_ts=$new_exp WHERE username='$u';"
+  sync_active_users_and_restart
+  echo "Renewed '$u' by +$days days."
+  sleep 1
 }
 
-perform_remove_hysteria_binary() {
-    remove_file "$EXECUTABLE_INSTALL_PATH"
+delete_account() {
+  read -rp "Username to delete: " u
+  if [[ -z "$u" ]]; then
+    echo "Username required!"
+    sleep 1
+    return
+  fi
+  sqlite3 "$DB_PATH" "DELETE FROM users WHERE username='$u';"
+  sync_active_users_and_restart
+  echo "Deleted '$u'."
+  sleep 1
 }
 
-perform_install_hysteria_example_config() {
-    tpl_etc_hysteria_config_json
+show_live_link() {
+  local now total active expired
+  now=$(date +%s)
+  total=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM users;")
+  active=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM users WHERE expiry_ts > $now;")
+  expired=$(sqlite3 "$DB_PATH" "SELECT COUNT(*) FROM users WHERE expiry_ts <= $now;")
+  echo ""
+  echo "================ LIVE STATS LINK ================"
+  echo "Total Users   : $total"
+  echo "Active Users  : $active"
+  echo "Expired Users : $expired"
+  echo "Web Link      : http://${VPS_IP}:8899/"
+  echo "JSON API Link : http://${VPS_IP}:8899/api/stats"
+  echo "================================================"
+  read -rp "Press Enter to continue..."
 }
 
-perform_install_hysteria_systemd() {
-    if [ "x$FORCE_NO_SYSTEMD" == "x2" ]; then
-        return
-    fi
-
-    install_content -Dm644 "$(tpl_hysteria_server_service)" "$SYSTEMD_SERVICES_DIR/hysteria-server.service"
-    install_content -Dm644 "$(tpl_hysteria_server_x_service)" "$SYSTEMD_SERVICES_DIR/hysteria-server@.service"
-
-    systemctl daemon-reload
-}
-
-perform_remove_hysteria_systemd() {
-    remove_file "$SYSTEMD_SERVICES_DIR/hysteria-server.service"
-    remove_file "$SYSTEMD_SERVICES_DIR/hysteria-server@.service"
-
-    systemctl daemon-reload
-}
-
-perform_install_hysteria_home_legacy() {
-    if ! is_user_exists "$HYSTERIA_USER"; then
-        echo -ne "Creating user $HYSTERIA_USER ... "
-        useradd -r -d "$HYSTERIA_HOME_DIR" -m "$HYSTERIA_USER"
-        echo "ok"
-    fi
-}
-
-perform_install_manager_script() {
-    local _manager_script="/usr/local/bin/${MENU_CMD}_manager.sh"
-    local _symlink_path="/usr/local/bin/${MENU_CMD}"
-
-    echo "Downloading manager script..."
-    if curl -o "$_manager_script" "$MANAGER_URL"; then
-        chmod +x "$_manager_script"
-    else
-        warning "Could not download $MANAGER_URL; creating fallback menu script at $_manager_script"
-        cat << 'EOF' > "$_manager_script"
-#!/usr/bin/env bash
 while true; do
-    clear
-    echo "=============================="
-    echo "       TYZ-UDP MENU"
-    echo "=============================="
-    echo "1. Status"
-    echo "2. Restart Service"
-    echo "3. Stop Service"
-    echo "4. View Config"
-    echo "0. Exit"
-    echo "=============================="
-    read -rp "Select an option: " opt
-    case "$opt" in
-        1) systemctl status hysteria-server.service --no-pager; read -rp "Press Enter..." ;;
-        2) systemctl restart hysteria-server.service; echo "Restarted."; sleep 1 ;;
-        3) systemctl stop hysteria-server.service; echo "Stopped."; sleep 1 ;;
-        4) cat /etc/hysteria/config.json; read -rp "Press Enter..." ;;
-        0) exit 0 ;;
-        *) echo "Invalid option"; sleep 1 ;;
-    esac
+  clear
+  echo "=============================="
+  echo "        TYZ-UDP MENU"
+  echo "=============================="
+  echo "1. Create Account (Add + Days)"
+  echo "2. View Accounts"
+  echo "3. Renew Account (+Days)"
+  echo "4. Delete Account"
+  echo "5. Live User Count Link"
+  echo "6. Service Status"
+  echo "0. Exit"
+  echo "=============================="
+  read -rp "Select an option: " opt
+  case "$opt" in
+    1) create_account ;;
+    2) view_accounts ;;
+    3) renew_account ;;
+    4) delete_account ;;
+    5) show_live_link ;;
+    6) systemctl status hysteria-server.service --no-pager; read -rp "Press Enter..." ;;
+    0) exit 0 ;;
+    *) echo "Invalid option"; sleep 1 ;;
+  esac
 done
+MGR
+chmod +x "$MANAGER_PATH"
+ln -sf "$MANAGER_PATH" "$SYMLINK_PATH"
+
+cat << 'SVC' > /etc/systemd/system/hysteria-server.service
+[Unit]
+Description=TYZ-UDP Service
+After=network.target
+
+[Service]
+User=root
+Group=root
+WorkingDirectory=/etc/hysteria
+ExecStart=/usr/local/bin/hysteria server --config /etc/hysteria/config.json
+Restart=on-failure
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
+SVC
+
+cat << 'WSVC' > /etc/systemd/system/tyzudp-web.service
+[Unit]
+Description=TYZ-UDP Live User Count Web Server
+After=network.target
+
+[Service]
+User=root
+ExecStart=/usr/bin/python3 /usr/local/bin/tyzudp_web.py
+Restart=on-failure
+RestartSec=3s
+
+[Install]
+WantedBy=multi-user.target
+WSVC
+
+IFACE=$(ip -4 route ls | awk '/default/ {print $5; exit}')
+if [[ -n "$IFACE" ]]; then
+  iptables -t nat -C PREROUTING -i "$IFACE" -p udp --dport 10000:65000 -j DNAT --to-destination "$UDP_PORT" 2>/dev/null || \
+  iptables -t nat -A PREROUTING -i "$IFACE" -p udp --dport 10000:65000 -j DNAT --to-destination "$UDP_PORT"
+  mkdir -p /etc/iptables
+  iptables-save > /etc/iptables/rules.v4 2>/dev/null || true
+fi
+
+cat << JSONINIT > "$CONFIG_FILE"
+{
+  "server": "${HOST_DOMAIN}",
+  "listen": "${UDP_PORT}",
+  "protocol": "udp",
+  "cert": "/etc/hysteria/hysteria.server.crt",
+  "key": "/etc/hysteria/hysteria.server.key",
+  "up": "100 Mbps",
+  "up_mbps": 100,
+  "down": "100 Mbps",
+  "down_mbps": 100,
+  "disable_udp": false,
+  "insecure": true,
+  "obfs": "${OBFS_VAL}",
+  "auth": {
+    "mode": "passwords",
+    "config": []
+  }
+}
+JSONINIT
+
+systemctl daemon-reload
+systemctl enable hysteria-server.service tyzudp-web.service
+systemctl restart hysteria-server.service tyzudp-web.service
+rm -f /tmp/tyzudp_setup.sh
+
+echo ""
+echo "Installation completed!"
+echo "Type 'tyzudp' to open the menu."
+echo "Live user link: http://${VPS_IP}:8899/"
 EOF
-        chmod +x "$_manager_script"
-    fi
-
-    echo "Creating symbolic link to run the manager using '${MENU_CMD}' command..."
-    ln -sf "$_manager_script" "$_symlink_path"
-
-    echo "Manager installed at $_manager_script"
-    echo "You can now run the menu using the '${MENU_CMD}' command."
-}
-
-is_hysteria_installed() {
-    if [ -f "$EXECUTABLE_INSTALL_PATH" ] || [ -h "$EXECUTABLE_INSTALL_PATH" ]; then
-        return 0
-    fi
-    return 1
-}
-
-get_running_services() {
-    if [ "x$FORCE_NO_SYSTEMD" == "x2" ]; then
-        return
-    fi
-
-    systemctl list-units --state=active --plain --no-legend \
-    | grep -o "hysteria-server@*[^\s]*.service" || true
-}
-
-restart_running_services() {
-    if [ "x$FORCE_NO_SYSTEMD" == "x2" ]; then
-        return
-    fi
-
-    echo "Restarting running service ... "
-
-    for service in $(get_running_services); do
-        echo -ne "Restarting $service ... "
-        systemctl restart "$service"
-        echo "done"
-    done
-}
-
-stop_running_services() {
-    if [ "x$FORCE_NO_SYSTEMD" == "x2" ]; then
-        return
-    fi
-
-    echo "Stopping running service ... "
-
-    for service in $(get_running_services); do
-        echo -ne "Stopping $service ... "
-        systemctl stop "$service"
-        echo "done"
-    done
-}
-
-perform_install() {
-    local _is_fresh_install
-    if ! is_hysteria_installed; then
-        _is_fresh_install=1
-    fi
-
-    perform_install_hysteria_binary
-    perform_install_hysteria_example_config
-    perform_install_hysteria_home_legacy
-    perform_install_hysteria_systemd
-    setup_ssl
-    start_services
-    perform_install_manager_script
-
-    if [ -n "$_is_fresh_install" ]; then
-        echo
-        echo -e "$(tbold)Congratulations! TYZ-UDP has been successfully installed on your server.$(treset)"
-        echo "Domain: $(tblue)$DOMAIN$(treset)"
-        echo "Obfs: $(tblue)$OBFS$(treset)"
-        echo "Use '$(tgreen)${MENU_CMD}$(treset)' command to open the menu."
-        echo
-    else
-        restart_running_services
-        start_services
-        echo
-        echo -e "$(tbold)TYZ-UDP has been successfully updated.${treset}"
-        echo "Use '$(tgreen)${MENU_CMD}$(treset)' command to open the menu."
-        echo
-    fi
-}
-
-perform_remove() {
-    perform_remove_hysteria_binary
-    stop_running_services
-    perform_remove_hysteria_systemd
-    remove_file "/usr/local/bin/${MENU_CMD}"
-    remove_file "/usr/local/bin/${MENU_CMD}_manager.sh"
-
-    echo
-    echo -e "$(tbold)Congratulations! TYZ-UDP has been successfully removed from your server.$(treset)"
-    echo
-}
-
-setup_ssl() {
-    echo "Installing SSL certificates for $DOMAIN..."
-
-    openssl genrsa -out /etc/hysteria/hysteria.ca.key 2048
-
-    openssl req -new -x509 -days 3650 -key /etc/hysteria/hysteria.ca.key -subj "/C=CN/ST=GD/L=SZ/O=Hysteria, Inc./CN=Hysteria Root CA" -out /etc/hysteria/hysteria.ca.crt
-
-    openssl req -newkey rsa:2048 -nodes -keyout /etc/hysteria/hysteria.server.key -subj "/C=CN/ST=GD/L=SZ/O=Hysteria, Inc./CN=$DOMAIN" -out /etc/hysteria/hysteria.server.csr
-
-    openssl x509 -req -extfile <(printf "subjectAltName=DNS:$DOMAIN,DNS:$DOMAIN") -days 3650 -in /etc/hysteria/hysteria.server.csr -CA /etc/hysteria/hysteria.ca.crt -CAkey /etc/hysteria/hysteria.ca.key -CAcreateserial -out /etc/hysteria/hysteria.server.crt
-}
-
-start_services() {
-    echo "Starting TYZ-UDP"
-    local _iface
-    _iface="$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | head -1)"
-
-    apt update
-    DEBIAN_FRONTEND=noninteractive debconf-set-selections <<< "iptables-persistent iptables-persistent/autosave_v4 boolean true"
-    DEBIAN_FRONTEND=noninteractive debconf-set-selections <<< "iptables-persistent iptables-persistent/autosave_v6 boolean true"
-    DEBIAN_FRONTEND=noninteractive apt -y install iptables-persistent
-
-    if [ -n "$_iface" ]; then
-        iptables -t nat -C PREROUTING -i "$_iface" -p udp --dport 10000:65000 -j DNAT --to-destination "$UDP_PORT" 2>/dev/null || \
-        iptables -t nat -A PREROUTING -i "$_iface" -p udp --dport 10000:65000 -j DNAT --to-destination "$UDP_PORT"
-
-        if command -v ip6tables >/dev/null 2>&1; then
-            ip6tables -t nat -C PREROUTING -i "$_iface" -p udp --dport 10000:65000 -j DNAT --to-destination "$UDP_PORT" 2>/dev/null || \
-            ip6tables -t nat -A PREROUTING -i "$_iface" -p udp --dport 10000:65000 -j DNAT --to-destination "$UDP_PORT" || true
-        fi
-
-        sysctl -w net.ipv4.conf.all.rp_filter=0 || true
-        sysctl -w "net.ipv4.conf.${_iface}.rp_filter=0" || true
-        cat << EOF > /etc/sysctl.conf
-net.ipv4.ip_forward = 1
-net.ipv4.conf.all.rp_filter = 0
-net.ipv4.conf.${_iface}.rp_filter = 0
-EOF
-    fi
-
-    sysctl -p || true
-    mkdir -p /etc/iptables
-    iptables-save > /etc/iptables/rules.v4 || true
-    if command -v ip6tables-save >/dev/null 2>&1; then
-        ip6tables-save > /etc/iptables/rules.v6 || true
-    fi
-    systemctl enable hysteria-server.service
-    systemctl start hysteria-server.service
-}
-
-main() {
-    parse_arguments "$@"
-    check_permission
-    check_environment
-    check_hysteria_user "hysteria"
-    check_hysteria_homedir "/var/lib/$HYSTERIA_USER"
-    case "$OPERATION" in
-        "install")
-            setup_db
-            perform_install
-            ;;
-        "remove")
-            perform_remove
-            ;;
-        *)
-            error "Unknown operation '$OPERATION'."
-            ;;
-    esac
-}
-
-main "$@"
+bash /tmp/tyzudp_setup.sh

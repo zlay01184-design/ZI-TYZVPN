@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# (c) 2026 Thu Ya Zaw (TYZ VPN Advanced Version with User Limit & Online Monitor)
+# (c) 2026 Thu Ya Zaw (TYZ VPN Advanced Version)
 set -e
 
 # =========================================================
@@ -7,15 +7,11 @@ set -e
 # =========================================================
 DOMAIN="ufire1.symvpn.shop"
 
-# PROTOCOL
+# PROTOCOL & PORTS
 PROTOCOL="udp"
-# UDP PORT
 UDP_PORT=":36712"
-# ONLINE WEB MONITOR PORT
 ONLINE_WEB_PORT="8888"
-# OBFS
 OBFS="tyzudp"
-# PASSWORDS (Default Initial Password)
 PASSWORD="tyzudp"
 
 # Script paths
@@ -291,98 +287,155 @@ perform_install_manager_script() {
     local _manager_script="/usr/local/bin/tyzudp_manager.sh"
     local _symlink_path="/usr/local/bin/tyzudp"
 
-    cat << 'EOF' > "$_manager_script"
+    cat << EOF > "$_manager_script"
 #!/usr/bin/env bash
 DB_PATH="/etc/hysteria/udpusers.db"
 CONFIG_FILE="/etc/hysteria/config.json"
-UDP_PORT=":36712"
+DOMAIN="$DOMAIN"
+UDP_PORT="$UDP_PORT"
+ONLINE_WEB_PORT="$ONLINE_WEB_PORT"
+OBFS="$OBFS"
+
+get_vps_ip() {
+    local ip_addr
+    ip_addr=\$(curl -4 -fsSL --max-time 3 https://api.ipify.org 2>/dev/null || curl -4 -fsSL --max-time 3 https://ifconfig.me 2>/dev/null || hostname -I 2>/dev/null | awk '{print \$1}')
+    echo "\${ip_addr:-Unknown}"
+}
+
+get_os_info() {
+    if [[ -f /etc/os-release ]]; then
+        . /etc/os-release
+        echo "\${PRETTY_NAME:-\$NAME \$VERSION_ID}"
+    else
+        uname -srm
+    fi
+}
+
+get_cpu_cores() {
+    nproc 2>/dev/null || grep -c ^processor /proc/cpuinfo 2>/dev/null || echo "1"
+}
+
+get_ram_info() {
+    free -h 2>/dev/null | awk '/^Mem:/ {print \$3 " / " \$2}' || echo "N/A"
+}
 
 regenerate_config_and_reload() {
     local today
-    today=$(date "+%Y-%m-%d")
-    sqlite3 "$DB_PATH" "DELETE FROM users WHERE expire_date IS NOT NULL AND expire_date < '$today';" 2>/dev/null || true
+    today=\$(date "+%Y-%m-%d")
+    sqlite3 "\$DB_PATH" "DELETE FROM users WHERE expire_date IS NOT NULL AND expire_date < '\$today';" 2>/dev/null || true
 
     local entries=()
     while IFS= read -r line; do
-        [[ -n "$line" ]] && entries+=("\"$line\"")
-    done < <(sqlite3 "$DB_PATH" "SELECT username || ':' || password FROM users;" 2>/dev/null || true)
+        [[ -n "\$line" ]] && entries+=("\"\\\$line\"")
+    done < <(sqlite3 "\$DB_PATH" "SELECT username || ':' || password FROM users;" 2>/dev/null || true)
 
     local IFS=","
-    local auth_list="${entries[*]}"
+    local auth_list="\${entries[*]}"
 
-    if [[ -f "$CONFIG_FILE" ]] && command -v jq >/dev/null 2>&1; then
-        jq --argjson arr "[$auth_list]" '.auth.config = $arr' "$CONFIG_FILE" > "${CONFIG_FILE}.tmp" && mv "${CONFIG_FILE}.tmp" "$CONFIG_FILE"
+    if [[ -f "\$CONFIG_FILE" ]] && command -v jq >/dev/null 2>&1; then
+        jq --argjson arr "[\$auth_list]" '.auth.config = \$arr' "\$CONFIG_FILE" > "\${CONFIG_FILE}.tmp" && mv "\${CONFIG_FILE}.tmp" "\$CONFIG_FILE"
     fi
 
     systemctl restart hysteria-server.service
 }
 
 show_online_monitor() {
-    local port_num="${UDP_PORT#:}"
+    local port_num="\${UDP_PORT#:}"
+    local vps_ip
+    vps_ip=\$(get_vps_ip)
     echo "================================================================="
     echo "              TYZ-UDP LIVE ONLINE MONITOR (OPTION 4)             "
     echo "================================================================="
     if systemctl is-active --quiet hysteria-server.service; then
-        echo -e "Service Status : \e[32mONLINE / RUNNING\e[0m"
+        echo -e "VPN Service  : \\e[32mONLINE / RUNNING\\e[0m"
     else
-        echo -e "Service Status : \e[31mOFFLINE / STOPPED\e[0m"
+        echo -e "VPN Service  : \\e[31mOFFLINE / STOPPED\\e[0m"
     fi
-    echo "UDP Port       : $UDP_PORT"
+    if systemctl is-active --quiet tyzudp-online.service; then
+        echo -e "Web Monitor  : \\e[32mON (RUNNING)\\e[0m"
+    else
+        echo -e "Web Monitor  : \\e[31mOFF (STOPPED)\\e[0m"
+    fi
+    echo "UDP Port     : \$UDP_PORT | OBFS: \$OBFS"
+    echo "Gen Link     : http://\${vps_ip}:\${ONLINE_WEB_PORT}/udpserver/online_app"
+    echo "Domain Link  : http://\${DOMAIN}:\${ONLINE_WEB_PORT}/udpserver/online_app"
     echo "-----------------------------------------------------------------"
 
     local peers=""
     if command -v ss >/dev/null 2>&1; then
-        peers=$(ss -unp 2>/dev/null | grep -E "hysteria|:${port_num}\b" | awk '$5 !~ /^(0\.0\.0\.0:\*|\[\*\]:\*|\*:0|$)/ {print $5}' | sort -u)
-    elif command -v netstat >/dev/null 2>&1; then
-        peers=$(netstat -anup 2>/dev/null | grep -E "hysteria|:${port_num}\b" | awk '$5 !~ /^(0\.0\.0\.0:\*|\[\*\]:\*|\*:0|$)/ {print $5}' | sort -u)
+        peers=\$(ss -unp 2>/dev/null | grep -E "hysteria|:\${port_num}\\b" | awk '\$5 !~ /^(0\\.0\\.0\\.0:\\*|\\[\\*\\]:\\*|\\*:0|\$)/ {print \$5}' | sort -u)
+    fi
+    if command -v conntrack >/dev/null 2>&1; then
+        local ct_peers
+        ct_peers=\$(conntrack -L -p udp 2>/dev/null | grep -E "dport=\${port_num}\\b|sport=\${port_num}\\b" | awk '{
+            src=""; dst=""; sport=""; dport="";
+            for (i=1; i<=NF; i++) {
+                if (\$i ~ /^src=/) src=substr(\$i,5);
+                else if (\$i ~ /^dst=/) dst=substr(\$i,5);
+                else if (\$i ~ /^sport=/) sport=substr(\$i,7);
+                else if (\$i ~ /^dport=/) dport=substr(\$i,7);
+            }
+            if (dport == "\${port_num}" && src !~ /^127\\./) print src ":" sport;
+            else if (sport == "\${port_num}" && dst !~ /^127\\./) print dst ":" dport;
+        }' | sort -u)
+        if [[ -n "\$ct_peers" ]]; then
+            peers=\$(printf "%s\n%s\n" "\$peers" "\$ct_peers" | sed '/^\$/d' | sort -u)
+        fi
     fi
 
     local online_count=0
-    if [[ -n "$peers" ]]; then
-        online_count=$(echo "$peers" | wc -l)
+    if [[ -n "\$peers" ]]; then
+        online_count=\$(echo "\$peers" | wc -l)
     fi
 
-    echo "Online VPN Peers : $online_count"
+    echo "Online Users / Peers : \$online_count"
     echo "-----------------------------------------------------------------"
-    if [[ "$online_count" -eq 0 ]]; then
+    if [[ "\$online_count" -eq 0 ]]; then
         echo "No active VPN client connections right now."
     else
-        printf "%-6s %-28s %-12s\n" "NO." "CONNECTED CLIENT IP:PORT" "STATUS"
+        printf "%-6s %-28s %-12s\\n" "NO." "CONNECTED CLIENT IP:PORT" "STATUS"
         echo "-----------------------------------------------------------------"
         local idx=1
         while IFS= read -r p; do
-            [[ -n "$p" ]] && printf "%-6s %-28s %-12s\n" "$idx" "$p" "ONLINE"
-            idx=$((idx + 1))
-        done <<< "$peers"
-    fi
-
-    echo "-----------------------------------------------------------------"
-    echo "Recent Connection / Service Activity:"
-    if command -v journalctl >/dev/null 2>&1; then
-        journalctl -u hysteria-server.service -n 6 --no-pager 2>/dev/null | grep -v "Config:\[" || true
+            [[ -n "\$p" ]] && printf "%-6s %-28s %-12s\\n" "\$idx" "\$p" "ONLINE"
+            idx=\$((idx + 1))
+        done <<< "\$peers"
     fi
     echo "================================================================="
 }
 
+VPS_IP_CACHE=\$(get_vps_ip)
+OS_INFO_CACHE=\$(get_os_info)
+CPU_CORES_CACHE=\$(get_cpu_cores)
+
 while true; do
     clear
-    echo "================================================="
-    echo "         TYZ-UDP ADVANCED MANAGER MENU           "
-    echo "================================================="
-    echo " 1. Create New User (with Device Limit & Expiry) "
-    echo " 2. View All Users & Details                     "
-    echo " 3. Delete User                                  "
-    echo " 4. View Online Users & Connection Status        "
-    echo " 5. Extend User Expiry Date                      "
-    echo " 6. Exit                                         "
-    echo "================================================="
+    RAM_NOW=\$(get_ram_info)
+    WEB_STATUS="OFF"
+    if systemctl is-active --quiet tyzudp-online.service; then
+        WEB_STATUS="ON"
+    fi
+    echo "================================================================="
+    echo "                TYZ-UDP ADVANCED MANAGER MENU                  "
+    echo "================================================================="
+    echo " OS / VPS   : \$OS_INFO_CACHE | CPU: \$CPU_CORES_CACHE Cores | RAM: \$RAM_NOW"
+    echo " IP / Domain: \$VPS_IP_CACHE | \$DOMAIN"
+    echo " UDP / OBFS : \$UDP_PORT | \$OBFS | Web(\$ONLINE_WEB_PORT): \$WEB_STATUS"
+    echo "================================================================="
+    echo " 1. Create New Account (User / Pass / Device / Days)"
+    echo " 2. View All Accounts & Details"
+    echo " 3. Delete Account"
+    echo " 4. View Online Users & Toggle Gen Link (Port \$ONLINE_WEB_PORT)"
+    echo " 5. Extend Account Expiry Date"
+    echo " 6. Exit"
+    echo "================================================================="
     read -p "Select option [1-6]: " choice
 
-    case $choice in
+    case \$choice in
         1)
-            echo "--- Create New User ---"
+            echo "--- Create New Account ---"
             read -p "Enter Username: " new_user
-            if [[ -z "$new_user" ]]; then
+            if [[ -z "\$new_user" ]]; then
                 echo "Username cannot be empty!"
                 read -p "Press Enter to continue..."
                 continue
@@ -391,48 +444,64 @@ while true; do
             read -p "Enter Max Devices Limit (e.g., 1 or 2): " max_dev
             read -p "Enter Validity in Days (e.g., 30): " days
 
-            if [[ -z "$max_dev" ]]; then max_dev=1; fi
-            if [[ -z "$days" ]]; then days=30; fi
+            if [[ -z "\$max_dev" ]]; then max_dev=1; fi
+            if [[ -z "\$days" ]]; then days=30; fi
 
-            exp_date=$(date -d "+$days days" "+%Y-%m-%d")
+            exp_date=\$(date -d "+\$days days" "+%Y-%m-%d")
 
-            sqlite3 "$DB_PATH" "INSERT OR REPLACE INTO users (username, password, max_devices, expire_date) VALUES ('$new_user', '$new_pass', $max_dev, '$exp_date');"
+            sqlite3 "\$DB_PATH" "INSERT OR REPLACE INTO users (username, password, max_devices, expire_date) VALUES ('\$new_user', '\$new_pass', \$max_dev, '\$exp_date');"
             regenerate_config_and_reload
-            echo "User '$new_user' created successfully! Expires on: $exp_date (Limit: $max_dev devices)"
+            echo "Account '\$new_user' created successfully! Expires on: \$exp_date (Limit: \$max_dev devices)"
             read -p "Press Enter to continue..."
             ;;
         2)
-            echo "--- All Registered Users ---"
-            printf "%-15s | %-15s | %-10s | %-15s\n" "USERNAME" "PASSWORD" "MAX DEV" "EXPIRE DATE"
+            echo "--- All Registered Accounts ---"
+            printf "%-15s | %-15s | %-10s | %-15s\\n" "USERNAME" "PASSWORD" "MAX DEV" "EXPIRE DATE"
             echo "-----------------------------------------------------------------"
-            sqlite3 "$DB_PATH" "SELECT username || ' | ' || password || ' | ' || max_devices || ' | ' || expire_date FROM users;" | column -s '|' -t
+            sqlite3 "\$DB_PATH" "SELECT username || ' | ' || password || ' | ' || max_devices || ' | ' || expire_date FROM users;" | column -s '|' -t
             echo ""
             read -p "Press Enter to continue..."
             ;;
         3)
-            echo "--- Delete User ---"
+            echo "--- Delete Account ---"
             read -p "Enter Username to delete: " del_user
-            sqlite3 "$DB_PATH" "DELETE FROM users WHERE username='$del_user';"
-            regenerate_config_and_reload
-            echo "User '$del_user' has been deleted."
+            if [[ -z "\$del_user" ]]; then
+                echo "Username cannot be empty!"
+            else
+                sqlite3 "\$DB_PATH" "DELETE FROM users WHERE username='\$del_user';"
+                regenerate_config_and_reload
+                echo "Account '\$del_user' has been deleted."
+            fi
             read -p "Press Enter to continue..."
             ;;
         4)
             show_online_monitor
-            read -p "Press Enter to continue..."
+            echo ""
+            read -p "Toggle Online Web Service (ON/OFF)? (y/N): " tog
+            if [[ "\$tog" =~ ^[Yy]\$ ]]; then
+                if systemctl is-active --quiet tyzudp-online.service; then
+                    systemctl stop tyzudp-online.service && systemctl disable tyzudp-online.service
+                    echo "Online Web Service turned OFF."
+                else
+                    systemctl enable tyzudp-online.service && systemctl start tyzudp-online.service
+                    echo "Online Web Service turned ON."
+                    echo "Gen Link: http://\${VPS_IP_CACHE}:\${ONLINE_WEB_PORT}/udpserver/online_app"
+                fi
+                read -p "Press Enter to continue..."
+            fi
             ;;
         5)
-            echo "--- Extend User Expiry Date ---"
+            echo "--- Extend Account Expiry Date ---"
             read -p "Enter Username: " ext_user
             read -p "Enter Extra Days to Add (e.g., 30): " add_days
 
-            current_exp=$(sqlite3 "$DB_PATH" "SELECT expire_date FROM users WHERE username='$ext_user';")
-            if [[ -z "$current_exp" ]]; then
-                echo "User not found!"
+            current_exp=\$(sqlite3 "\$DB_PATH" "SELECT expire_date FROM users WHERE username='\$ext_user';")
+            if [[ -z "\$current_exp" ]]; then
+                echo "Account not found!"
             else
-                new_exp=$(date -d "$current_exp + $add_days days" "+%Y-%m-%d")
-                sqlite3 "$DB_PATH" "UPDATE users SET expire_date='$new_exp' WHERE username='$ext_user';"
-                echo "User '$ext_user' extended successfully! New expiry date: $new_exp"
+                new_exp=\$(date -d "\$current_exp + \$add_days days" "+%Y-%m-%d")
+                sqlite3 "\$DB_PATH" "UPDATE users SET expire_date='\$new_exp' WHERE username='\$ext_user';"
+                echo "Account '\$ext_user' extended successfully! New expiry date: \$new_exp"
             fi
             read -p "Press Enter to continue..."
             ;;

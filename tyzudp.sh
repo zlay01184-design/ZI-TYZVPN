@@ -11,6 +11,8 @@ DOMAIN="ufire1.symvpn.shop"
 PROTOCOL="udp"
 # UDP PORT
 UDP_PORT=":36712"
+# ONLINE WEB MONITOR PORT
+ONLINE_WEB_PORT="8888"
 # OBFS
 OBFS="tyzudp"
 # PASSWORDS (Default Initial Password)
@@ -23,6 +25,7 @@ CONFIG_DIR="/etc/hysteria"
 USER_DB="$CONFIG_DIR/udpusers.db"
 REPO_URL="https://github.com/apernet/hysteria"
 CONFIG_FILE="$CONFIG_DIR/config.json"
+ONLINE_SCRIPT_PATH="/usr/local/bin/tyzudp_online_web.py"
 CURL_FLAGS=(-L -f -q --retry 5 --retry-delay 10 --retry-max-time 60)
 
 has_command() {
@@ -47,12 +50,12 @@ check_permission() {
 }
 
 install_prereqs() {
-    echo "Installing required packages (sqlite3, curl, jq, etc.)..."
+    echo "Installing required packages (sqlite3, curl, jq, python3, conntrack, etc.)..."
     export DEBIAN_FRONTEND=noninteractive
     echo "iptables-persistent iptables-persistent/autosave_v4 boolean true" | debconf-set-selections 2>/dev/null || true
     echo "iptables-persistent iptables-persistent/autosave_v6 boolean true" | debconf-set-selections 2>/dev/null || true
     apt-get update -qq
-    apt-get install -y -qq iptables-persistent sqlite3 curl jq bsdmainutils iproute2 openssl
+    apt-get install -y -qq iptables-persistent sqlite3 curl jq bsdmainutils iproute2 openssl python3 conntrack
     mkdir -p "$CONFIG_DIR"
     touch "$USER_DB"
 }
@@ -163,6 +166,122 @@ WantedBy=multi-user.target
 EOF
 }
 
+install_online_web_service() {
+    cat << EOF > "$ONLINE_SCRIPT_PATH"
+#!/usr/bin/env python3
+import json
+import re
+import subprocess
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+HOST = "0.0.0.0"
+PORT = $ONLINE_WEB_PORT
+UDP_PORT_NUM = "${UDP_PORT#:}"
+DOMAIN_NAME = "$DOMAIN"
+
+def get_online_peers():
+    peers = set()
+    try:
+        out = subprocess.check_output(["ss", "-unp"], stderr=subprocess.DEVNULL, text=True)
+        for line in out.splitlines():
+            if "hysteria" in line or f":{UDP_PORT_NUM}" in line:
+                parts = line.split()
+                if len(parts) >= 5:
+                    peer = parts[4].strip()
+                    if peer and not re.match(r"^(0\.0\.0\.0:\*|\[\*\]:\*|\*:0)$", peer):
+                        peers.add(peer)
+    except Exception:
+        pass
+
+    try:
+        out = subprocess.check_output(["conntrack", "-L", "-p", "udp"], stderr=subprocess.DEVNULL, text=True)
+        for line in out.splitlines():
+            if f"dport={UDP_PORT_NUM}" in line or f"sport={UDP_PORT_NUM}" in line:
+                m = re.search(r"src=([0-9a-fA-F\.:]+)\s+dst=([0-9a-fA-F\.:]+)\s+sport=(\d+)\s+dport=(\d+)", line)
+                if m:
+                    src_ip, dst_ip, sport, dport = m.groups()
+                    if dport == UDP_PORT_NUM and not src_ip.startswith("127."):
+                        peers.add(f"{src_ip}:{sport}")
+                    elif sport == UDP_PORT_NUM and not dst_ip.startswith("127."):
+                        peers.add(f"{dst_ip}:{dport}")
+    except Exception:
+        pass
+
+    return sorted(peers)
+
+def service_running():
+    try:
+        res = subprocess.run(
+            ["systemctl", "is-active", "--quiet", "hysteria-server.service"],
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+class Handler(BaseHTTPRequestHandler):
+    def do_GET(self):
+        path = self.path.split("?", 1)[0].rstrip("/")
+        if path in ("", "/udpserver/online_app", "/server/online_app", "/online_app"):
+            peers = get_online_peers()
+            count = len(peers)
+            payload = {
+                "domain": DOMAIN_NAME,
+                "udp_port": f":{UDP_PORT_NUM}",
+                "service_running": service_running(),
+                "online": count,
+                "online_count": count,
+                "count": count,
+                "total": count,
+                "users": peers,
+                "online_peers": peers,
+                "updated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC"),
+            }
+            body = json.dumps(payload, indent=2).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+        else:
+            body = b'{"error":"Not found. Use /udpserver/online_app"}'
+            self.send_response(404)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.end_headers()
+            self.wfile.write(body)
+
+    def log_message(self, format, *args):
+        return
+
+if __name__ == "__main__":
+    server = ThreadingHTTPServer((HOST, PORT), Handler)
+    server.serve_forever()
+EOF
+    chmod +x "$ONLINE_SCRIPT_PATH"
+
+    cat << EOF > "$SYSTEMD_SERVICES_DIR/tyzudp-online.service"
+[Unit]
+Description=TYZ-UDP Web Online Monitor Service
+After=network.target hysteria-server.service
+
+[Service]
+User=root
+Group=root
+ExecStart=/usr/bin/python3 $ONLINE_SCRIPT_PATH
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+    systemctl daemon-reload
+    systemctl enable tyzudp-online.service
+    systemctl restart tyzudp-online.service
+}
+
 perform_install_hysteria_systemd() {
     tpl_hysteria_server_service > "$SYSTEMD_SERVICES_DIR/hysteria-server.service"
     systemctl daemon-reload
@@ -200,48 +319,49 @@ regenerate_config_and_reload() {
 
 show_online_monitor() {
     local port_num="${UDP_PORT#:}"
-    echo "--- Online Users & Active Connections ---"
+    echo "================================================================="
+    echo "              TYZ-UDP LIVE ONLINE MONITOR (OPTION 4)             "
+    echo "================================================================="
     if systemctl is-active --quiet hysteria-server.service; then
-        echo -e "Service Status : \e[32mRUNNING (Active)\e[0m"
+        echo -e "Service Status : \e[32mONLINE / RUNNING\e[0m"
     else
-        echo -e "Service Status : \e[31mSTOPPED (Inactive)\e[0m"
+        echo -e "Service Status : \e[31mOFFLINE / STOPPED\e[0m"
     fi
-    echo "Listening Port : $UDP_PORT"
+    echo "UDP Port       : $UDP_PORT"
     echo "-----------------------------------------------------------------"
 
-    local raw_sockets=""
+    local peers=""
     if command -v ss >/dev/null 2>&1; then
-        raw_sockets=$(ss -unp 2>/dev/null | grep -E "hysteria|:${port_num}\b" || true)
+        peers=$(ss -unp 2>/dev/null | grep -E "hysteria|:${port_num}\b" | awk '$5 !~ /^(0\.0\.0\.0:\*|\[\*\]:\*|\*:0|$)/ {print $5}' | sort -u)
     elif command -v netstat >/dev/null 2>&1; then
-        raw_sockets=$(netstat -anup 2>/dev/null | grep -E "hysteria|:${port_num}\b" || true)
+        peers=$(netstat -anup 2>/dev/null | grep -E "hysteria|:${port_num}\b" | awk '$5 !~ /^(0\.0\.0\.0:\*|\[\*\]:\*|\*:0|$)/ {print $5}' | sort -u)
     fi
 
-    if [[ -z "$raw_sockets" ]]; then
-        echo "No active UDP client connections detected right now."
+    local online_count=0
+    if [[ -n "$peers" ]]; then
+        online_count=$(echo "$peers" | wc -l)
+    fi
+
+    echo "Online VPN Peers : $online_count"
+    echo "-----------------------------------------------------------------"
+    if [[ "$online_count" -eq 0 ]]; then
+        echo "No active VPN client connections right now."
     else
-        printf "%-8s %-24s %-24s\n" "STATE" "LOCAL ADDRESS" "PEER / REMOTE IP"
+        printf "%-6s %-28s %-12s\n" "NO." "CONNECTED CLIENT IP:PORT" "STATUS"
         echo "-----------------------------------------------------------------"
-        echo "$raw_sockets" | awk '{
-            state = $1
-            local_addr = $4
-            peer_addr = $5
-            if (local_addr != "" && peer_addr != "") {
-                printf "%-8s %-24s %-24s\n", state, local_addr, peer_addr
-            }
-        }'
-        echo "-----------------------------------------------------------------"
-        local peer_count
-        peer_count=$(echo "$raw_sockets" | awk '$5 !~ /^(0\.0\.0\.0:\*|\[\*\]:\*|\*:0|$)/ {print $5}' | sort -u | wc -l)
-        echo "Unique Connected Remote Endpoints : $peer_count"
+        local idx=1
+        while IFS= read -r p; do
+            [[ -n "$p" ]] && printf "%-6s %-28s %-12s\n" "$idx" "$p" "ONLINE"
+            idx=$((idx + 1))
+        done <<< "$peers"
     fi
 
     echo "-----------------------------------------------------------------"
-    echo "Recent Hysteria Log Lines (last 8):"
+    echo "Recent Connection / Service Activity:"
     if command -v journalctl >/dev/null 2>&1; then
-        journalctl -u hysteria-server.service -n 8 --no-pager 2>/dev/null || true
+        journalctl -u hysteria-server.service -n 6 --no-pager 2>/dev/null | grep -v "Config:\[" || true
     fi
-    echo "-----------------------------------------------------------------"
-    echo "Note: Hysteria v1 handles UDP packets directly; active peers above show live network connections."
+    echo "================================================================="
 }
 
 while true; do
@@ -350,11 +470,13 @@ start_services() {
     primary_dev=$(ip -4 route ls | grep default | grep -Po '(?<=dev )(\S+)' | head -1)
     if [[ -n "$primary_dev" ]]; then
         iptables -t nat -A PREROUTING -i "$primary_dev" -p udp --dport 10000:65000 -j DNAT --to-destination "$UDP_PORT"
+        iptables -I INPUT -p tcp --dport "$ONLINE_WEB_PORT" -j ACCEPT 2>/dev/null || true
         iptables-save > /etc/iptables/rules.v4 || true
     fi
 
     systemctl enable hysteria-server.service
     systemctl restart hysteria-server.service
+    install_online_web_service
 }
 
 main() {
@@ -368,6 +490,7 @@ main() {
     perform_install_manager_script
     start_services
     echo -e "Congratulations! Advanced TYZ-UDP has been successfully installed."
+    echo "Online Web URL: http://$DOMAIN:$ONLINE_WEB_PORT/udpserver/online_app"
     echo "Use 'tyzudp' command anytime to open your full control panel menu."
 }
 
